@@ -7,7 +7,8 @@ Pourquoi : un LLM laissé libre choisit presque toujours des barres, et peut se 
 chiffre. Ici :
 - le TYPE de graphique découle de la forme des données (règles ci-dessous) ;
 - les DONNÉES des graphiques et les VALEURS des KPIs sont calculées par Pandas ;
-- l'IA n'écrit que les mots (titres, lectures, décisions) à partir des faits fournis.
+- l'IA raisonne sur le problème métier, CHOISIT dans ce catalogue valide et écrit les textes ; Python
+  vérifie son choix (ids valides, pas deux graphiques sur les mêmes données, types variés).
 
 Règles de type de graphique :
 - évolution dans le temps (≥ 4 périodes)            → line
@@ -32,6 +33,8 @@ from app.services.openai_service import (
 
 MAX_CHARTS = 4
 MAX_KPIS = 5
+MAX_POOL_CHARTS = 14      # taille du catalogue de graphiques proposé à l'IA
+_RATIO_NUM_TOKENS = {"marge", "margin", "profit", "benefice", "cout", "cost", "depense", "charge", "remise", "discount", "frais"}
 MIN_SCORE = 0.3          # sous ce score, un graphique n'est pas ajouté (au-delà de 2)
 REPEAT_PENALTY = 0.6      # score × 0,6 par graphique du même type déjà retenu
 SAME_MEASURE_PENALTY = 0.8
@@ -647,7 +650,7 @@ def _kpi_trend(ctx: _Ctx, spec: dict):
     return direction, f"{_signed_pct(pct)} ({labels[0]} → {labels[-1]})"
 
 
-def _build_kpis(ctx: _Ctx) -> list:
+def _kpi_candidates(ctx: _Ctx) -> list:
     specs = list(ctx.specs.values())
     kpis = []
     if not specs:
@@ -746,14 +749,61 @@ def _build_kpis(ctx: _Ctx) -> list:
     # 5) volume d'activité
     kpis.append(_kpi("count", "Nombre de lignes", _fmt(ctx.n), ctx.n, "users", f"{ctx.n} lignes analysées."))
 
-    # dédoublonnage par clé, puis limite
+    # 6) candidats supplémentaires, proposés à l'IA (placés après les KPIs recommandés par les règles)
+    real_sums = [sp for sp in sums if not sp["estimate"]]
+    den = next((sp for sp in real_sums if sp["role"] == "montant"
+                and not (set(_tokens(sp["name"])) & _RATIO_NUM_TOKENS)), None)
+    nums = [sp for sp in real_sums if set(_tokens(sp["name"])) & _RATIO_NUM_TOKENS]
+    if den is not None:
+        tden = den["series"].dropna().sum()
+        for sp in nums[:2]:
+            tnum = sp["series"].dropna().sum()
+            if tden > 0:
+                ratio = tnum / tden * 100
+                kpis.append(_kpi(f"ratio:{sp['name']}", f"{sp['label']} en % de {den['label']}",
+                                 f"{_c(ratio)} %", _f(ratio), "percent",
+                                 f"{sp['label']} total {ctx.fv(sp, tnum)} pour {den['label']} total {ctx.fv(den, tden)} "
+                                 f"= {_c(ratio)} % (taux calculé sur les totaux)."))
+
+    if main:
+        ts = _time_series(ctx, main)
+        if ts is not None:
+            labels, vals = _complete_values(ts, main)
+            if len(vals) >= 3 and vals[-2]:
+                g = (vals[-1] - vals[-2]) / abs(vals[-2]) * 100
+                direction = "stable" if abs(g) < 2 else ("up" if g > 0 else "down")
+                kpis.append(_kpi(f"growth:{main['name']}", f"{main['label']} : dernière période vs précédente",
+                                 _signed_pct(g), _f(g), "trending-up" if g >= 0 else "trending-down",
+                                 f"{main['label']} ({ts['gran']}) : {labels[-2]} = {ctx.fv(main, vals[-2])} → "
+                                 f"{labels[-1]} = {ctx.fv(main, vals[-1])} ({_signed_pct(g)}) ; "
+                                 f"{len(vals)} périodes complètes disponibles.", direction))
+        for dim in list(ctx.dims)[:3]:
+            grp = _group(ctx, dim, main)
+            if grp is None or len(grp) < 5:
+                continue
+            vals = grp["sum"]
+            if (vals < 0).any() or vals.sum() <= 0:
+                continue
+            top3 = float(vals.iloc[:3].sum() / vals.sum()) * 100
+            kpis.append(_kpi(f"top3:{dim}", f"Part des 3 premiers ({dim})", f"{_c(top3)} %", _f(top3), "target",
+                             f"{main['label']} par {dim} : les 3 premiers ({', '.join(grp.index[:3])}) pèsent "
+                             f"{_c(top3)} % du total sur {len(grp)} modalités."))
+            break
+
+    for dim in list(ctx.dims)[:2]:
+        k = int(ctx.df[dim].dropna().nunique())
+        if k >= 2:
+            kpis.append(_kpi(f"distinct:{dim}", f"Nombre de {dim} distincts", _fmt(k), k, "users",
+                             f"{k} {dim} distincts sur {ctx.n} lignes (en moyenne {_c(ctx.n / k)} lignes par {dim})."))
+
+    # dédoublonnage par clé (pas de limite : l'IA choisit dans le catalogue)
     seen, out = set(), []
     for k in kpis:
         if k["kind"] in seen:
             continue
         seen.add(k["kind"])
         out.append(k)
-    return out[:MAX_KPIS]
+    return out
 
 
 # ============================================================================
@@ -764,8 +814,10 @@ def build_plan(df: pd.DataFrame, metadata: dict, selected_insights: list) -> dic
     """
     Retourne :
     {
-      "charts": [ {id, type, data, options, facts, default_title, default_description, insight_id} ],
-      "kpis":   [ {id, label, value, raw_value, unit, trend, trend_value, description, icon, kind, _facts} ],
+      "charts": CATALOGUE de graphiques valides (≤ 14) ; « recommended » = choix des règles statistiques,
+                {id, type, data, options, facts, family, group, cap_family, default_title, ..., recommended},
+      "kpis":   CATALOGUE de KPIs aux valeurs figées ; « recommended » = choix des règles,
+                {id, label, value, raw_value, unit, trend, trend_value, description, icon, kind, _facts, recommended},
       "insight_facts": { insight_id: [faits] },
       "notes": [...]
     }
@@ -803,19 +855,36 @@ def build_plan(df: pd.DataFrame, metadata: dict, selected_insights: list) -> dic
         if cand:
             cands.append(cand)
 
-    chosen = _select_charts(cands)
+    chosen = _select_charts(cands)              # recommandation des règles (types variés)
+    chosen_ids = {id(c) for c in chosen}
+    pool, seen = list(chosen), {(c["group"], c["type"]) for c in chosen}
+    for c in sorted((c for c in cands if id(c) not in chosen_ids), key=lambda c: -c["score"]):
+        key = (c["group"], c["type"])
+        if key in seen:
+            continue
+        seen.add(key)
+        pool.append(c)
+        if len(pool) >= MAX_POOL_CHARTS:
+            break
+
     charts = []
-    for i, c in enumerate(chosen):
+    for i, c in enumerate(pool):
         ch = c["chart"]
+        data_label = " × ".join(str(x) for x in (c["dim"], c["measure"]) if x) or str(c["group"][-1])
+        if c["family"] == "time":
+            data_label = f"{c['measure']} dans le temps"
         charts.append({
             "id": f"chart_{i + 1}", "type": ch["type"], "data": ch["data"], "options": ch["options"],
-            "facts": c["facts"], "family": c["family"], "default_title": c["title"],
-            "default_description": c["description"], "insight_id": c["bound"],
+            "facts": c["facts"], "family": c["family"], "data_label": data_label,
+            "group": "|".join(str(x) for x in c["group"]), "cap_family": _cap_family(ch["type"]),
+            "default_title": c["title"], "default_description": c["description"],
+            "insight_id": c["bound"], "recommended": i < len(chosen),
         })
 
-    kpis = _build_kpis(ctx)
+    kpis = _kpi_candidates(ctx)
     for i, k in enumerate(kpis):
         k["id"] = f"kpi_{i + 1}"
+        k["recommended"] = i < MAX_KPIS
 
     notes = []
     est = next((s for s in ctx.specs.values() if s["estimate"]), None)
@@ -823,4 +892,5 @@ def build_plan(df: pd.DataFrame, metadata: dict, selected_insights: list) -> dic
         notes.append(f"CA ESTIMÉ = somme ligne par ligne de {est['from'][0]} × {est['from'][1]} ; le fichier n'a pas de "
                      f"colonne montant : toujours écrire « estimation » et recommander d'ajouter une colonne Montant/CA.")
     notes.append(f"Devise des montants : {ctx.currency}.")
-    return {"charts": charts, "kpis": kpis, "insight_facts": insight_facts, "notes": notes}
+    return {"charts": charts, "kpis": kpis, "insight_facts": insight_facts, "notes": notes,
+            "type_cap": dict(TYPE_CAP), "max_charts": MAX_CHARTS, "max_kpis": MAX_KPIS}

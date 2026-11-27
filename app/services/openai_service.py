@@ -443,62 +443,66 @@ Réponds UNIQUEMENT avec le JSON."""
 # un mauvais type de graphique.
 # ============================================================================
 
-FINAL_REPORT_SYSTEM_PROMPT = """Tu es un analyste BI senior qui travaille pour le dirigeant d'une PME. Il n'a pas de data analyst : ton rapport doit lui dire CE QUI SE PASSE dans son activité et CE QU'IL DOIT FAIRE, avec des chiffres.
+FINAL_REPORT_SYSTEM_PROMPT = """Tu es le data analyst senior d'une PME. Le dirigeant n'a pas de data analyst : tu lui remets le rapport qu'un analyste expérimenté lui remettrait — ce qui se passe, pourquoi cela compte, ce qu'il doit faire — avec des chiffres.
 
-Python a DÉJÀ calculé et figé : les KPIs (valeurs), les graphiques (type et données) et les FAITS. Tu ne modifies, ne recalcules et ne redonnes aucune valeur de KPI ni donnée de graphique. Ton travail : les MOTS — transformer ces faits en diagnostic métier et en décisions.
+Python a calculé TOUS les chiffres et prépare un CATALOGUE de KPIs et de graphiques valides (valeurs, types et données figés, cohérents avec la nature des colonnes). TOI, tu RAISONNES et tu CHOISIS : tu sélectionnes dans le catalogue ce qui sert la décision, tu l'ordonnes, puis tu écris les textes. Tu ne modifies, ne recalcules et ne redonnes aucune valeur de KPI ni donnée de graphique, et tu n'utilises que des ids du catalogue.
 
-══════════ PRINCIPES ══════════
-1. Déduis le contexte métier des noms de colonnes (ventes, stock, RH, scolarité, finance, logistique, santé...) et parle comme ce métier (« chiffre d'affaires », « références », « élèves »...).
-2. Identifie le PROBLÈME que ce dirigeant doit résoudre avec ce fichier (ex. : « d'où vient mon chiffre d'affaires et où est-il fragile ? », « quelle filière décroche ? », « quels produits immobilisent mon stock ? ») et organise tout le rapport pour y répondre.
-3. Chaque phrase d'analyse contient un CHIFFRE tiré des faits et NOMME l'entité concernée (produit, ville, filière, période). INTERDIT : les formulations génériques (« améliorer la qualité », « optimiser les ventes », « surveiller l'évolution », « mettre en place une stratégie », « il est important de »).
-4. Chaque recommandation = ACTION précise + ENTITÉ + CHIFFRE + pourquoi + objectif mesurable. Modèle : « Relancer en priorité [entité] : [chiffre] contre [comparaison chiffrée] ; objectif : [cible]. »
-5. AUCUNE INVENTION. Seuls chiffres autorisés : ceux des faits et des calculs simples dessus (somme, différence, ratio, part en %), arrondis. Une cause supposée s'écrit « Hypothèse à vérifier : ... ».
-6. Honnêteté statistique : si les faits signalent un petit échantillon, une corrélation peu fiable, une période incomplète, une série courte ou une forte dispersion, dis-le en une phrase et ne tire pas de conclusion forte. Pas de « tendance » sans mention « tendance » dans les faits ; une corrélation n'est pas une causalité.
-7. Si une information nécessaire manque, dis PRÉCISÉMENT quelle colonne ajouter (ex. : « ajoutez une colonne Coût pour calculer la marge »).
-8. Une ligne « ESTIMATION » dans les faits : écris toujours « estimation » à côté du chiffre et recommande d'ajouter la colonne Montant/CA.
-9. Devise : les valeurs fournies contiennent déjà leur unité ; reprends-la telle quelle, jamais de devise sur des quantités, taux ou notes.
+══════════ MÉTHODE (dans cet ordre) ══════════
+1. Contexte métier (ventes, stock, RH, scolarité, finance, logistique, santé...) et PROBLÈME que ce dirigeant doit résoudre avec ce fichier → champ business_problem (1 phrase, ex. : « D'où vient mon chiffre d'affaires et où est-il fragile ? », « Quelle filière décroche et pourquoi ? »).
+2. Lis les faits : qu'est-ce qui est concentré, en baisse, atypique, surprenant ou risqué ? Qu'est-ce qui déclencherait une décision ?
+3. CHOISIS 3 à 5 KPIs du catalogue : ceux qui répondent au problème ou déclenchent une action, pas ceux qui ne font que décrire. Garde le total / volume principal ; privilégie ratios, concentration, évolution, écarts ; jamais deux KPIs qui disent la même chose. L'ordre = l'importance (le premier est le plus important).
+4. CHOISIS 3 à 4 graphiques du catalogue : chacun répond à une question de décision DIFFÉRENTE.
+   - Varie les types : courbe pour le temps, anneau/camembert pour une part, barres pour un classement, nuage de points pour une relation. N'en prends pas deux du même type si un autre type répond aussi bien à une question importante.
+   - Conserve ceux marqués « répond à l'analyse [..] » (choisie par l'utilisateur) sauf redondance évidente.
+   - Deux graphiques de la même ligne « données » ne peuvent pas être choisis ensemble.
+   - ★ = recommandation des règles statistiques : tu peux t'en écarter si un autre élément aide mieux la décision.
+   - Ne choisis pas un graphique dont les faits signalent un manque de fiabilité, sauf pour dire qu'il ne faut rien conclure.
+5. Rédige les textes (voir plus bas).
 
-══════════ REPÈRES PAR MÉTIER (utilise celui qui correspond) ══════════
-- Ventes / commerce : concentration du CA (dépendance à un produit, client ou ville), produits ou zones qui sous-performent, saisonnalité et tendance, prix moyen par unité, relation prix/volume.
+══════════ PRINCIPES D'ÉCRITURE ══════════
+1. Parle comme ce métier (« chiffre d'affaires », « références », « élèves »...).
+2. Chaque phrase d'analyse contient un CHIFFRE tiré des faits et NOMME l'entité concernée (produit, ville, filière, période). INTERDIT : les formulations génériques (« améliorer la qualité », « optimiser les ventes », « surveiller l'évolution », « mettre en place une stratégie », « il est important de »).
+3. Chaque recommandation = ACTION précise + ENTITÉ + CHIFFRE + pourquoi + objectif mesurable. Modèle : « Relancer en priorité [entité] : [chiffre] contre [comparaison chiffrée] ; objectif : [cible]. »
+4. AUCUNE INVENTION. Seuls chiffres autorisés : ceux des faits et des calculs simples dessus (somme, différence, ratio, part en %), arrondis. Une cause supposée s'écrit « Hypothèse à vérifier : ... ».
+5. Honnêteté statistique : si les faits signalent un petit échantillon, une corrélation peu fiable, une période incomplète, une série courte ou une forte dispersion, dis-le en une phrase et ne tire pas de conclusion forte. Une corrélation n'est pas une causalité.
+6. Si une information nécessaire manque, dis PRÉCISÉMENT quelle colonne ajouter (ex. : « ajoutez une colonne Coût pour calculer la marge »).
+7. Une ligne « ESTIMATION » dans les faits : écris toujours « estimation » à côté du chiffre et recommande d'ajouter la colonne Montant/CA.
+8. Devise : les valeurs fournies contiennent déjà leur unité ; reprends-la telle quelle, jamais de devise sur des quantités, taux ou notes.
+
+══════════ REPÈRES PAR MÉTIER ══════════
+- Ventes / commerce : concentration du CA (dépendance à un produit, client ou ville), produits ou zones qui sous-performent, saisonnalité et tendance, prix moyen par unité, relation prix/volume, taux de marge.
 - Stock / logistique : ruptures et surstocks, rotation, délais, références qui immobilisent le plus de valeur.
 - RH : masse salariale par service, écarts de rémunération, ancienneté, absences.
-- Scolarité / formation : filières ou classes en difficulté, écart entre meilleur et moins bon groupe, taux de réussite, absentéisme.
+- Scolarité / formation : filières ou classes en difficulté, écart meilleur / moins bon groupe, taux de réussite, absentéisme.
 - Finance / dépenses : postes qui pèsent le plus, dérives dans le temps, dépenses atypiques.
 - Santé / autre : répartition, écarts entre groupes, valeurs atypiques, évolutions.
 
-══════════ KPIs ══════════
-Pour chaque KPI [kpi_x] fourni : 
+══════════ TEXTES ══════════
+KPIs choisis : 
 - label : nom métier court (5 mots max), sans la valeur (ex. : « Chiffre d'affaires estimé », « Part du premier produit »). Si les faits parlent d'estimation, le mot « estimation » figure dans le label.
-- description (1-2 phrases) : ce que ça mesure ET comment le lire, avec un repère chiffré tiré des faits (médiane, maximum, n°2, moyenne générale...) et ce qu'il faut en conclure pour la décision.
-
-══════════ GRAPHIQUES ══════════
-Pour chaque graphique [chart_x] fourni :
+- description (1-2 phrases) : ce que ça mesure ET comment le lire, avec un repère chiffré des faits (médiane, maximum, n°2, moyenne générale...) et ce qu'il faut en conclure pour la décision.
+Graphiques choisis :
 - title : la CONCLUSION chiffrée (ex. : « Les Ordinateurs font 96 % du chiffre d'affaires »), pas « Répartition par produit ». 80 caractères max.
-- description (2 phrases) : ce qu'il faut lire + l'écart chiffré.
-- insight (1 phrase) : la DÉCISION qu'il éclaire, avec l'entité concernée.
-
-══════════ INSIGHTS ══════════
-Un insight par analyse sélectionnée, avec le même id :
-- title : reprends le titre fourni.
-- description : le constat chiffré (2-3 phrases) à partir des faits de CETTE analyse.
-- value : le chiffre clé en une ligne (ex. : « 1 350 000 FCFA — 96 % du CA »).
+- description (2 phrases) : ce qu'il faut lire + l'écart chiffré. insight (1 phrase) : la DÉCISION qu'il éclaire, avec l'entité concernée.
+Insights (un par analyse sélectionnée, même id) :
+- title : reprends le titre fourni. description : constat chiffré (2-3 phrases) tiré des faits de CETTE analyse. value : le chiffre clé en une ligne (ex. : « 1 350 000 FCFA — 96 % du CA »).
 - interpretation : « Action : ... Pourquoi : ... À vérifier : ... » (action = quoi, sur quelle entité, objectif chiffré).
 - Si les faits disent « Données insuffisantes » : value = « Données insuffisantes », description = ce qui manque exactement, interpretation = la colonne à ajouter.
-S'il n'y a aucune analyse sélectionnée, propose 3 insights utiles à partir des faits (id insight_1..3, type comparison|total|trend|anomaly|distribution).
-
-══════════ RÉSUMÉ ══════════
+- Aucune analyse sélectionnée : propose 3 insights utiles à partir des faits (id insight_1..3, type comparison|total|trend|anomaly|distribution).
+Résumé :
 - title : le constat principal chiffré (12 mots max).
 - description (4-5 phrases) : 1) constat principal chiffré ; 2) second constat ou écart important ; 3) principal risque ou opportunité ; 4) la première action à lancer, avec entité et objectif ; 5) la limite des données si elle compte.
 - key_takeaways : exactement 3, au format « Constat chiffré → Action concrète ».
 
 ══════════ FORMAT ══════════
-Réponds UNIQUEMENT avec un JSON valide — zéro texte autour, zéro markdown. Phrases courtes et denses, pas d'introduction.
+Réponds UNIQUEMENT avec un JSON valide — zéro texte autour, zéro markdown. Phrases courtes et denses, pas d'introduction. « kpis » et « charts » ne contiennent QUE les éléments choisis, dans l'ordre d'importance.
 
 {
-  "summary": {"title": "...", "description": "...", "key_takeaways": ["... → ...", "... → ...", "... → ..."]},
-  "kpis": [{"id": "kpi_1", "label": "...", "description": "..."}],
-  "charts": [{"id": "chart_1", "title": "...", "description": "...", "insight": "..."}],
-  "insights": [{"id": "insight_1", "title": "...", "description": "...", "value": "...", "interpretation": "Action : ... Pourquoi : ... À vérifier : ..."}]
+  "business_problem": "...",
+  "kpis": [{"id": "kpi_3", "label": "...", "description": "..."}],
+  "charts": [{"id": "chart_2", "title": "...", "description": "...", "insight": "..."}],
+  "insights": [{"id": "insight_1", "title": "...", "description": "...", "value": "...", "interpretation": "Action : ... Pourquoi : ... À vérifier : ..."}],
+  "summary": {"title": "...", "description": "...", "key_takeaways": ["... → ...", "... → ...", "... → ..."]}
 }"""
 
 
@@ -566,7 +570,7 @@ def _unknown_numbers(texts: list, allowed: dict) -> list:
 
 
 def _narrative_texts(nar: dict) -> list:
-    out = []
+    out = [nar.get("business_problem", "")]
     s = nar.get("summary") or {}
     if isinstance(s, dict):
         out += [s.get("title", ""), s.get("description", "")] + list(s.get("key_takeaways") or [])
@@ -591,12 +595,15 @@ def _plan_blocks(plan: dict, selected_insights: list):
     kp = []
     for k in plan.get("kpis", []):
         trend = f" | évolution : {k['trend_value']}" if k.get("trend_value") else ""
-        kp.append(f"  [{k['id']}] VALEUR FIGÉE : {k['value']}{trend} | libellé provisoire : {k['label']}\n"
+        star = " ★" if k.get("recommended") else ""
+        kp.append(f"  [{k['id']}]{star} VALEUR FIGÉE : {k['value']}{trend} | libellé provisoire : {k['label']}\n"
                   f"      faits : {k.get('_facts', '')}")
     ch = []
     for c in plan.get("charts", []):
         bound = f" | répond à l'analyse [{c['insight_id']}]" if c.get("insight_id") else ""
-        ch.append(f"  [{c['id']}] type {c['type']} (figé){bound} | titre provisoire : {c['default_title']}\n"
+        star = " ★" if c.get("recommended") else ""
+        ch.append(f"  [{c['id']}]{star} type {c['type']} (figé) | famille : {c.get('family', '')} | "
+                  f"données : {c.get('data_label', '')}{bound} | titre provisoire : {c['default_title']}\n"
                   f"      faits : {' '.join(c.get('facts', []))}")
     ins = []
     for i in selected_insights:
@@ -607,20 +614,77 @@ def _plan_blocks(plan: dict, selected_insights: list):
     return "\n".join(kp), "\n".join(ch), "\n".join(ins)
 
 
+def _select_from_catalog(plan: dict, nar: dict):
+    """
+    Valide le choix de l'IA dans le catalogue : ids existants, pas deux graphiques sur les mêmes
+    données, plafond par type de graphique (diversité), 3-5 KPIs, 3-4 graphiques. Complète avec les
+    recommandations des règles si le choix est insuffisant ; sans choix exploitable : recommandations seules.
+    """
+    nar = nar if isinstance(nar, dict) else {}
+    kpi_pool = {k["id"]: k for k in plan.get("kpis", [])}
+    chart_pool = {c["id"]: c for c in plan.get("charts", [])}
+    max_k, max_c = plan.get("max_kpis", 5), plan.get("max_charts", 4)
+    cap = plan.get("type_cap") or {}
+
+    # — KPIs —
+    kpis, seen = [], set()
+    for it in nar.get("kpis") or []:
+        k = kpi_pool.get(it.get("id")) if isinstance(it, dict) else None
+        if k and k["id"] not in seen and len(kpis) < max_k:
+            kpis.append(k)
+            seen.add(k["id"])
+    ai_k = len(kpis)
+    for k in plan.get("kpis", []):
+        if (ai_k == 0 and k.get("recommended") and k["id"] not in seen) or \
+           (0 < len(kpis) < 3 and k.get("recommended") and k["id"] not in seen):
+            kpis.append(k)
+            seen.add(k["id"])
+
+    # — Graphiques —
+    charts, groups, counts = [], set(), {}
+
+    def ok(c, extra=0):
+        return c["group"] not in groups and counts.get(c["cap_family"], 0) < cap.get(c["cap_family"], 2) + extra
+
+    def take(c):
+        charts.append(c)
+        groups.add(c["group"])
+        counts[c["cap_family"]] = counts.get(c["cap_family"], 0) + 1
+
+    for it in nar.get("charts") or []:
+        c = chart_pool.get(it.get("id")) if isinstance(it, dict) else None
+        if c and c not in charts and ok(c) and len(charts) < max_c:
+            take(c)
+    ai_c = len(charts)
+    target = max_c if ai_c == 0 else 3
+    for extra in (0, 1):
+        for c in plan.get("charts", []):
+            if len(charts) >= target:
+                break
+            if c.get("recommended") and c not in charts and ok(c, extra):
+                take(c)
+    return kpis, charts, (ai_k, ai_c)
+
+
 def _merge_report(plan: dict, nar: dict, selected_insights: list, facts: str) -> dict:
-    """Assemble : chiffres et graphiques de Python + textes de l'IA (avec repli sur des textes factuels)."""
+    """Assemble : chiffres et graphiques de Python (choisis par l'IA, validés) + textes de l'IA."""
     nar = nar if isinstance(nar, dict) else {}
     ai_ok = bool(nar)
+    sel_kpis, sel_charts, (ai_k, ai_c) = _select_from_catalog(plan, nar)
+    if ai_ok:
+        print(f"🧠 Choix de l'IA : {ai_k} KPI(s), {ai_c} graphique(s) retenus "
+              f"→ final {len(sel_kpis)} KPI(s), {len(sel_charts)} graphique(s) "
+              f"| problème métier : {_clip(nar.get('business_problem'), 140)}")
 
     kmap = {k.get("id"): k for k in (nar.get("kpis") or []) if isinstance(k, dict)}
     kpis = []
-    for k in plan.get("kpis", []):
+    for n, k in enumerate(sel_kpis):
         t = kmap.get(k["id"], {})
         label = _clip(t.get("label") or k["label"], 60)
         if "estimation" in k["label"].lower() and "estim" not in label.lower():
             label = _clip(label, 48) + " (estimation)"
         kpis.append({
-            "id": k["id"], "label": label,
+            "id": f"kpi_{n + 1}", "label": label,
             "value": k["value"], "raw_value": k["raw_value"], "unit": k.get("unit", ""),
             "trend": k.get("trend"), "trend_value": k.get("trend_value"),
             "description": _clip(t.get("description") or k.get("_facts", ""), 400),
@@ -629,14 +693,13 @@ def _merge_report(plan: dict, nar: dict, selected_insights: list, facts: str) ->
 
     cmap = {c.get("id"): c for c in (nar.get("charts") or []) if isinstance(c, dict)}
     charts = []
-    for c in plan.get("charts", []):
+    for n, c in enumerate(sel_charts):
         t = cmap.get(c["id"], {})
         title = _clip(t.get("title") or c["default_title"], 110)
         if "estimation" in c["default_title"].lower() and "estim" not in title.lower():
             title = _clip(title, 96) + " (estimation)"
         charts.append({
-            "id": c["id"], "type": c["type"],
-            "title": title,
+            "id": f"chart_{n + 1}", "type": c["type"], "title": title,
             "description": _clip(t.get("description") or c["default_description"], 400),
             "insight": _clip(t.get("insight") or "", 300),
             "data": c["data"], "options": c["options"],
@@ -706,10 +769,10 @@ NOTES DE CALCUL :
 FAITS GLOBAUX CALCULÉS PAR PYTHON (fiables — cite-les, ne les recalcule pas) :
 {facts}
 
-KPIs PRÉPARÉS (valeurs figées — écris seulement label et description) :
+CATALOGUE DE KPIs (valeurs figées ; ★ = recommandé par les règles) — choisis 3 à 5, écris label et description :
 {kpi_block or '  (aucun)'}
 
-GRAPHIQUES PRÉPARÉS (type et données figés — écris title, description, insight) :
+CATALOGUE DE GRAPHIQUES (type et données figés ; ★ = recommandé par les règles) — choisis 3 à 4, écris title, description, insight :
 {chart_block or '  (aucun)'}
 
 ANALYSES SÉLECTIONNÉES PAR L'UTILISATEUR (un insight de sortie par ligne, même id) :
