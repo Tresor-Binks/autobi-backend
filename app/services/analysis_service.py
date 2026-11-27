@@ -20,18 +20,23 @@ from app.services.excel_service import load_from_json
 
 def run_analysis_pipeline(
     dataset_id: str,
-    sample: dict,
-    metadata: dict,
-    ai_instructions: dict,
-    selected_insights: list,
+    sample: Optional[dict] = None,
+    metadata: Optional[dict] = None,
+    ai_instructions: Optional[dict] = None,
+    selected_insights: Optional[list] = None,
+    json_path: Optional[str] = None,
 ) -> dict:
     from app.services.openai_service import generate_final_report
 
+    ai_instructions = ai_instructions or {}
+    selected_insights = selected_insights or []
+
     dataset_stem = Path(dataset_id).stem if dataset_id else dataset_id
-    json_path = Path("data/uploads") / f"{dataset_stem}.json"
-    print(f"📂 Pipeline: {dataset_id!r} → {json_path}")
-    print(f"📂 exists: {json_path.exists()} | cwd: {Path.cwd()}")
-    df, _ = load_from_json(str(json_path))
+    # Chemin explicite fourni par l'appelant (fichier unique par upload) ; repli sur l'ancien schéma
+    path = Path(json_path) if json_path else Path("data/uploads") / f"{dataset_stem}.json"
+    print(f"📂 Pipeline: {dataset_id!r} → {path} (exists: {path.exists()})")
+    df, file_meta = load_from_json(str(path))
+    metadata = metadata or file_meta or {}
     print(f"✅ Dataset chargé: {len(df)} lignes")
 
     aggregated_data = compute_aggregations(df, metadata, selected_insights)

@@ -39,7 +39,7 @@ router = APIRouter(
 # ============================================================================
 
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
-async def register(
+def register(
     request: RegisterRequest,
     db: Session = Depends(get_db)
 ):
@@ -78,7 +78,7 @@ async def register(
 # ============================================================================
 
 @router.post("/login", response_model=AuthResponse)
-async def login(
+def login(
     request: LoginRequest,
     db: Session = Depends(get_db)
 ):
@@ -109,11 +109,11 @@ async def login(
 
 
 # ============================================================================
-# ROUTE : PROFIL UTILISATEUR (CORRIGÉE)
+# ROUTE : PROFIL UTILISATEUR
 # ============================================================================
 
 @router.get("/me", response_model=UserProfile, response_model_exclude_unset=False)
-async def get_current_user_profile(
+def get_current_user_profile(
     current_user: User = Depends(get_current_user)
 ):
     # Forcer la sérialisation explicite de l'objet ORM SQLAlchemy
@@ -125,7 +125,7 @@ async def get_current_user_profile(
 # ============================================================================
 
 @router.get("/verify", status_code=status.HTTP_200_OK)
-async def verify_token(
+def verify_token(
     current_user: User = Depends(get_current_user)
 ):
     return {
