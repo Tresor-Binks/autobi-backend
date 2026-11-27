@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager
 import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.routers import auth, analysis, user
@@ -21,10 +20,11 @@ async def lifespan(app: FastAPI):
     # Plus de marge que les 40 threads par défaut (uploads de 3 min possibles)
     anyio.to_thread.current_default_thread_limiter().total_tokens = THREADPOOL_SIZE
 
-    # Analyses restées PROCESSING après un redémarrage → FAILED + remboursement
-    await run_in_threadpool(analysis.recover_interrupted_analyses)
-    # Fichiers temporaires orphelins
-    await run_in_threadpool(analysis.cleanup_temp_files)
+    # Maintenance périodique (démarre immédiatement, dans un thread daemon) :
+    # - analyses interrompues par un redémarrage → FAILED + remboursement
+    # - brouillons jamais payés et abandonnés → supprimés (ligne + fichiers)
+    # - fichiers temporaires orphelins
+    analysis.start_janitor()
 
     print(f"🚀 {settings.APP_NAME} v{settings.APP_VERSION} démarré")
     yield

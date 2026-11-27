@@ -1,38 +1,41 @@
 """
 ROUTES D'ANALYSE
 
-Workflow en 2 étapes :
-1. POST /analysis/upload
-   → Lit le fichier, génère les métadonnées
-   → Appelle GPT-4o-mini IMMÉDIATEMENT (timeout 3 min)
-   → Crée l'analyse en PENDING, retourne métadonnées + insights
-
-2. POST /analysis/{id}/confirm
-   → Verrouille la ligne de l'analyse (anti double-confirm)
-   → Vérifie le forfait / débite les jetons de façon atomique
-   → Met l'analyse en file d'attente (pool de workers borné)
+CYCLE DE VIE D'UNE ANALYSE
+  1. POST /analysis/upload
+     → lit le fichier, appelle l'IA (suggestions), crée un BROUILLON (statut PENDING).
+     → Le brouillon n'est PAS une analyse : il n'apparaît pas dans l'historique, ne coûte rien,
+       et il est supprimé automatiquement (avec ses fichiers) s'il est abandonné (DRAFT_TTL).
+  2. POST /analysis/{id}/confirm
+     → verrouille la ligne, vérifie le forfait / débite les jetons de façon atomique,
+       passe en PROCESSING et met l'analyse en file d'attente.
+     → C'est SEULEMENT à cet instant que l'analyse entre dans l'historique.
+  3. Traitement en arrière-plan (workers) : indépendant de la page du client.
+     L'utilisateur peut fermer la page ou changer d'écran : l'analyse se termine toute seule
+     (COMPLETED) et on la retrouve dans l'historique.
+  4. Échec (erreur, serveur redémarré, délai dépassé) → FAILED + REMBOURSEMENT automatique des jetons.
 
 Autres endpoints :
 - POST /analysis/validate          → Validation structure fichier
 - POST /analysis/validate-insight  → Validation insight via OpenAI
-- GET  /analysis/                  → Liste des analyses
+- GET  /analysis/                  → Historique (analyses payées uniquement : jamais les brouillons)
 - POST /analysis/{id}/ask          → Question IA sur une analyse
-- GET  /analysis/{id}              → Résultats d'une analyse
-- DELETE /analysis/{id}            → Suppression
+- GET  /analysis/{id}              → Résultats d'une analyse (ou brouillon, pour son propriétaire)
+- DELETE /analysis/{id}            → Suppression (brouillon ou analyse terminée)
 
 CONCURRENCE
-- Routes bloquantes (Pandas, OpenAI, DB) déclarées en `def` : FastAPI les exécute
-  dans un pool de threads, la boucle d'événements n'est jamais bloquée.
-- Fichiers uniques par upload (user_id + uuid) : aucune collision possible.
+- Routes bloquantes en `def` (pool de threads FastAPI) : la boucle d'événements n'est jamais bloquée.
+- Fichiers uniques par upload (user_id + uuid).
 - Pool de workers daemon borné (AUTOBI_MAX_CONCURRENT_ANALYSES, défaut 4) + file d'attente.
 - Verrou de ligne (SELECT ... FOR UPDATE) sur /confirm + débit de jetons atomique.
-- Analyses interrompues (redémarrage) : marquées FAILED et remboursées.
+- Un « janitor » périodique : récupère les analyses interrompues (remboursées) et purge les brouillons abandonnés.
 """
 
 import json
 import os
 import queue
 import threading
+import time
 import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -42,7 +45,7 @@ from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, and_, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -66,15 +69,16 @@ RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 ALLOWED_EXTENSIONS = SUPPORTED_EXTENSIONS
 MAX_FILE_SIZE = 10 * 1024 * 1024
 
-# ── Réglages de concurrence (surchargeables par variables d'environnement) ──
+# ── Réglages (surchargeables par variables d'environnement) ──
 MAX_CONCURRENT_ANALYSES = int(os.getenv("AUTOBI_MAX_CONCURRENT_ANALYSES", "4"))  # analyses simultanées
 MAX_QUEUED_ANALYSES = int(os.getenv("AUTOBI_MAX_QUEUED_ANALYSES", "100"))        # file d'attente max
 MAX_ACTIVE_PER_USER = int(os.getenv("AUTOBI_MAX_ACTIVE_PER_USER", "3"))          # analyses simultanées / utilisateur
 PROCESSING_TIMEOUT = timedelta(minutes=int(os.getenv("AUTOBI_PROCESSING_TIMEOUT_MIN", "30")))
+DRAFT_TTL = timedelta(hours=float(os.getenv("AUTOBI_DRAFT_TTL_HOURS", "2")))     # durée de vie d'un brouillon non payé
+JANITOR_INTERVAL_SEC = int(os.getenv("AUTOBI_JANITOR_INTERVAL_SEC", "600"))
 
-# Échec du pipeline (OpenAI en erreur, etc.) : rembourser les jetons ?
-# False = comportement d'origine (pas de remboursement). Passer à True pour rembourser.
-REFUND_ON_FAILURE = False
+# Une analyse payée qui échoue est TOUJOURS remboursée (erreur du pipeline, redémarrage, délai dépassé).
+REFUND_ON_FAILURE = True
 
 
 def calculate_token_cost(file_size_bytes: int) -> int:
@@ -90,6 +94,15 @@ def _safe_unlink(path: Optional[Path]):
             path.unlink()
     except Exception:
         pass
+
+
+def _delete_analysis_files(file_path: Optional[str]):
+    """Supprime le dataset JSON d'une analyse et son fichier de résultats."""
+    if not file_path:
+        return
+    p = Path(file_path)
+    _safe_unlink(p)
+    _safe_unlink(RESULTS_DIR / f"{p.stem}_results.json")
 
 
 # ============================================================================
@@ -149,7 +162,7 @@ def _mark_failed(db: Session, analysis_id: int, message: str, refund: bool) -> b
             return False
 
         amount = int(row.tokens_consumed or 0) if refund else 0
-        msg = message[:1800] + (" Jetons remboursés." if amount > 0 else "")
+        msg = message[:1800] + (" Vos jetons ont été remboursés." if amount > 0 else "")
         values = {
             Analysis.status: AnalysisStatus.FAILED,
             Analysis.error_message: msg,
@@ -183,12 +196,14 @@ def _is_stale(analysis: Analysis) -> bool:
     return datetime.utcnow() - ref > PROCESSING_TIMEOUT
 
 
+# ============================================================================
+# MAINTENANCE : analyses interrompues, brouillons abandonnés, fichiers temporaires
+# ============================================================================
+
 def recover_interrupted_analyses() -> int:
     """
-    À appeler au démarrage : les analyses PROCESSING plus anciennes que le timeout
-    (thread mort lors d'un redémarrage) passent en FAILED avec remboursement.
-    Sûr avec plusieurs workers uvicorn : une analyse récente n'est jamais touchée.
-    Les analyses interrompues plus récemment sont rattrapées par GET /analysis/{id}.
+    Analyses PROCESSING plus anciennes que le timeout (thread mort lors d'un redémarrage)
+    → FAILED + remboursement. Sûr avec plusieurs workers uvicorn : une analyse récente n'est jamais touchée.
     """
     db = SessionLocal()
     count = 0
@@ -202,11 +217,59 @@ def recover_interrupted_analyses() -> int:
         ]
         db.rollback()
         for aid in ids:
-            if _mark_failed(db, aid, "Analyse interrompue (redémarrage du serveur).", refund=True):
+            if _mark_failed(db, aid, "Analyse interrompue (redémarrage du serveur ou délai dépassé).",
+                            refund=True):
                 count += 1
         if count:
             print(f"♻️  {count} analyse(s) interrompue(s) récupérée(s) et remboursée(s)")
     except Exception:
+        traceback.print_exc()
+    finally:
+        db.close()
+    return count
+
+
+def purge_abandoned_drafts() -> int:
+    """
+    Supprime les brouillons (PENDING) jamais payés au-delà de DRAFT_TTL : ligne + fichiers.
+    Aucun jeton n'a été débité pour un brouillon, il n'y a donc rien à rembourser.
+    Un brouillon en cours de confirmation est protégé par le verrou de ligne.
+    """
+    db = SessionLocal()
+    count = 0
+    try:
+        now = datetime.utcnow()
+        cutoff = now - DRAFT_TTL
+        # Brouillons récents : started_at = date d'upload. Anciens brouillons (avant ce correctif) : started_at NULL,
+        # on se base sur created_at avec une marge d'un jour (fuseau de la base inconnu).
+        legacy_cutoff = datetime.now() - DRAFT_TTL - timedelta(days=1)
+        ids = [
+            r.id for r in db.query(Analysis.id).filter(
+                Analysis.status == AnalysisStatus.PENDING,
+                or_(
+                    Analysis.started_at < cutoff,
+                    and_(Analysis.started_at.is_(None), Analysis.created_at < legacy_cutoff),
+                ),
+            ).all()
+        ]
+        db.rollback()
+        for aid in ids:
+            a = (
+                db.query(Analysis)
+                .filter(Analysis.id == aid, Analysis.status == AnalysisStatus.PENDING)
+                .populate_existing().with_for_update().first()
+            )
+            if a is None:           # confirmé ou supprimé entre-temps
+                db.rollback()
+                continue
+            _delete_analysis_files(a.file_path)
+            db.delete(a)
+            db.commit()
+            count += 1
+        if count:
+            print(f"🧹 {count} brouillon(s) abandonné(s) supprimé(s)")
+    except Exception:
+        db.rollback()
         traceback.print_exc()
     finally:
         db.close()
@@ -225,6 +288,32 @@ def cleanup_temp_files(max_age_seconds: int = 3600) -> None:
                 pass
     except Exception:
         pass
+
+
+_janitor_started = False
+_janitor_lock = threading.Lock()
+
+
+def start_janitor():
+    """Lance (une seule fois) la maintenance périodique, dès le démarrage puis toutes les JANITOR_INTERVAL_SEC."""
+    global _janitor_started
+    with _janitor_lock:
+        if _janitor_started:
+            return
+        _janitor_started = True
+
+    def loop():
+        while True:
+            try:
+                recover_interrupted_analyses()
+                purge_abandoned_drafts()
+                cleanup_temp_files()
+            except Exception:
+                traceback.print_exc()
+            time.sleep(JANITOR_INTERVAL_SEC)
+
+    threading.Thread(target=loop, name="analysis-janitor", daemon=True).start()
+    print(f"🧽 Maintenance démarrée (brouillons expirés après {DRAFT_TTL}, contrôle toutes les {JANITOR_INTERVAL_SEC}s)")
 
 
 # ============================================================================
@@ -330,7 +419,8 @@ def validate_custom_insight(
 
 
 # ============================================================================
-# LISTE DES ANALYSES
+# HISTORIQUE
+# Uniquement les analyses PAYÉES (PROCESSING / COMPLETED / FAILED) : jamais les brouillons.
 # ============================================================================
 
 @router.get("/", response_model=list[AnalysisListItem])
@@ -340,7 +430,7 @@ def list_analyses(
 ):
     analyses = (
         db.query(Analysis)
-        .filter(Analysis.user_id == current_user.id)
+        .filter(Analysis.user_id == current_user.id, Analysis.status != AnalysisStatus.PENDING)
         .order_by(Analysis.created_at.desc())
         .all()
     )
@@ -355,7 +445,7 @@ def list_analyses(
 
 
 # ============================================================================
-# UPLOAD — ÉTAPE 1/2
+# UPLOAD — ÉTAPE 1/2 : crée un BROUILLON (invisible dans l'historique, sans coût)
 # ============================================================================
 
 @router.post("/upload", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
@@ -413,7 +503,8 @@ def upload_file(
         suggested_insights = ai_instructions.get("insights", [])
         print(f"✅ {len(suggested_insights)} insights générés par GPT-4o-mini")
 
-        # 3. Création de l'analyse PENDING
+        # 3. BROUILLON : statut PENDING = pas encore payé = pas une analyse (absent de l'historique).
+        #    started_at sert ici de date d'upload pour l'expiration ; /confirm le remplace par la date de lancement.
         analysis = Analysis(
             user_id=user_id,
             file_name=original_name[:255],
@@ -421,6 +512,7 @@ def upload_file(
             file_path=str(json_path),
             status=AnalysisStatus.PENDING,
             tokens_consumed=0,
+            started_at=datetime.utcnow(),
             results={
                 "metadata": metadata,
                 "suggested_insights": suggested_insights,
@@ -431,7 +523,7 @@ def upload_file(
         db.commit()
         db.refresh(analysis)
 
-        print(f"📁 Upload #{analysis.id} prêt ({calculate_token_cost(len(content))} jeton(s) requis)")
+        print(f"📝 Brouillon #{analysis.id} prêt ({calculate_token_cost(len(content))} jeton(s) requis à la confirmation)")
 
         return UploadResponse(
             analysis_id=analysis.id,
@@ -460,8 +552,8 @@ def upload_file(
 
 
 # ============================================================================
-# CONFIRM — ÉTAPE 2/2
-# Verrou de ligne → vérifs → débit atomique → file d'attente.
+# CONFIRM — ÉTAPE 2/2 : PAIEMENT → l'analyse existe vraiment
+# Verrou de ligne → vérifs → débit atomique → PROCESSING → file d'attente.
 # ============================================================================
 
 @router.post("/{analysis_id}/confirm")
@@ -491,7 +583,10 @@ def confirm_analysis(
     )
 
     if not analysis:
-        raise HTTPException(status_code=404, detail="Analyse introuvable.")
+        raise HTTPException(
+            status_code=404,
+            detail="Analyse introuvable ou expirée. Veuillez envoyer à nouveau votre fichier."
+        )
 
     if analysis.status != AnalysisStatus.PENDING:
         raise HTTPException(
@@ -549,16 +644,17 @@ def confirm_analysis(
     else:
         selected_insights = all_suggested
 
-    # Fichier présent AVANT tout débit
+    # Fichier présent AVANT tout débit : sinon le brouillon est inutilisable (supprimé), rien n'est débité.
     json_path = Path(analysis.file_path) if analysis.file_path else None
     if not json_path or not json_path.exists():
-        analysis.status = AnalysisStatus.FAILED
-        analysis.error_message = "Fichier de données introuvable."
-        analysis.finished_at = datetime.utcnow()
+        db.delete(analysis)
         db.commit()
-        raise HTTPException(status_code=500, detail="Fichier de données introuvable.")
+        raise HTTPException(
+            status_code=410,
+            detail="Le fichier de cette analyse n'est plus disponible. Veuillez l'envoyer à nouveau (aucun jeton débité)."
+        )
 
-    # ── 3. DÉBIT ATOMIQUE + PASSAGE EN PROCESSING (une seule transaction) ────
+    # ── 3. PAIEMENT ATOMIQUE + PASSAGE EN PROCESSING (une seule transaction) ─
     if token_cost > 0:
         try:
             deduct_tokens(db, user, token_cost, commit=False)
@@ -569,13 +665,13 @@ def confirm_analysis(
 
     analysis.status = AnalysisStatus.PROCESSING
     analysis.tokens_consumed = token_cost
-    analysis.started_at = datetime.utcnow()   # = mise en file ; sert aussi au contrôle de péremption
+    analysis.started_at = datetime.utcnow()   # = lancement ; sert aussi au contrôle de péremption
     analysis.finished_at = None
     analysis.error_message = None
     existing_results["selected_insights"] = selected_insights
     analysis.results = existing_results
     flag_modified(analysis, "results")
-    db.commit()
+    db.commit()    # ← à partir d'ici l'analyse est payée : elle apparaît dans l'historique
 
     # ── 4. MISE EN FILE D'ATTENTE (workers bornés) ───────────────────────────
     try:
@@ -593,7 +689,7 @@ def confirm_analysis(
             detail="Le serveur est très sollicité. Réessayez dans quelques minutes (jetons remboursés)."
         )
 
-    print(f"🚀 Analyse #{analysis_id} en file — {len(selected_insights)} insight(s) sélectionné(s)")
+    print(f"🚀 Analyse #{analysis_id} payée et en file — {len(selected_insights)} insight(s) sélectionné(s)")
 
     db.refresh(user)
     return {
@@ -607,6 +703,8 @@ def confirm_analysis(
 
 # ============================================================================
 # TÂCHE DE FOND (exécutée par un worker du pool)
+# Indépendante de la page du client : se termine même si l'utilisateur est parti.
+# En cas d'échec → FAILED + remboursement (REFUND_ON_FAILURE).
 # ============================================================================
 
 def run_analysis_background(
@@ -675,7 +773,11 @@ def run_analysis_background(
         traceback.print_exc()
         try:
             db.rollback()
-            _mark_failed(db, analysis_id, str(e), refund=REFUND_ON_FAILURE)
+            _mark_failed(
+                db, analysis_id,
+                f"L'analyse a échoué : {e}",
+                refund=REFUND_ON_FAILURE,
+            )
         except Exception:
             traceback.print_exc()
     finally:
@@ -786,7 +888,7 @@ def get_analysis(
 
 
 # ============================================================================
-# DELETE ANALYSE
+# DELETE ANALYSE (brouillon, analyse terminée ou échouée)
 # ============================================================================
 
 @router.delete("/{analysis_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -807,10 +909,6 @@ def delete_analysis(
             detail="Analyse en cours de traitement : suppression impossible pour l'instant."
         )
 
-    if analysis.file_path:
-        p = Path(analysis.file_path)
-        _safe_unlink(p)
-        _safe_unlink(RESULTS_DIR / f"{p.stem}_results.json")
-
+    _delete_analysis_files(analysis.file_path)
     db.delete(analysis)
     db.commit()
