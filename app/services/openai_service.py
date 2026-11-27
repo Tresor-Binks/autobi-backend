@@ -4,14 +4,17 @@ OPENAI SERVICE
 1. get_analysis_instructions(sample)  — pendant l'upload → suggestions d'insights métier
 2. generate_final_report(...)         — après /confirm → rapport JSON complet
 
-Principe : Python calcule et vérifie les chiffres (faits), l'IA les interprète
-en langage métier et propose des actions concrètes. L'IA n'invente aucun chiffre.
+Principe : Python calcule les chiffres, choisit les types de graphiques et fige les KPIs
+(chart_planner) ; l'IA n'écrit que les textes métier (libellés, lectures, décisions)
+à partir de ces faits. Un audit vérifie qu'elle n'invente aucun chiffre.
 """
 
 import json
 import os
 import re
 import unicodedata
+
+import numpy as np
 from openai import OpenAI
 
 MODEL = "gpt-4o-mini"
@@ -183,7 +186,7 @@ def _build_facts_digest(aggregated_data: dict, metadata: dict) -> str:
             pass
 
     # — Comparaisons par catégorie —
-    gb_lines, qty, price = [], {}, {}
+    gb_lines = []
     for key, g in (agg.get("groupby") or {}).items():
         try:
             xcol, ycol = g.get("x_col"), g.get("y_col")
@@ -193,10 +196,6 @@ def _build_facts_digest(aggregated_data: dict, metadata: dict) -> str:
                 continue
             sums, means = g.get("sum_values") or [], g.get("mean_values") or []
             counts = g.get("count_values") or []
-            if role == "quantite" and len(sums) == len(labels):
-                qty.setdefault(xcol, {}).update(dict(zip(labels, sums)))
-            if role == "prix_unitaire" and len(means) == len(labels):
-                price.setdefault(xcol, {}).update(dict(zip(labels, means)))
             metric = _metric_for(ycol, g.get("recommended_aggregation", "mean"))
             vals = sums if metric == "sum" else means
             if len(vals) != len(labels):
@@ -222,23 +221,6 @@ def _build_facts_digest(aggregated_data: dict, metadata: dict) -> str:
         except Exception:
             pass
     lines.extend(gb_lines[:14])
-
-    # — Chiffre d'affaires estimé (quantité × prix moyen) si le fichier n'a pas de colonne montant —
-    if not any(_role(c) == "montant" for c in gk):
-        for xcol in qty:
-            try:
-                common = [l for l in qty[xcol] if l in price.get(xcol, {})]
-                if len(common) < 2:
-                    continue
-                est = {l: qty[xcol][l] * price[xcol][l] for l in common}
-                tot = sum(est.values())
-                top = sorted(est.items(), key=lambda kv: kv[1], reverse=True)[:3]
-                lines.append(
-                    f"- CA ESTIMÉ par {xcol} (ESTIMATION = quantité totale × prix moyen du groupe ; le fichier n'a pas de "
-                    f"colonne montant) : total {_fmt(tot)} ; " +
-                    " ; ".join(f"{l} = {_fmt(v)} ({_pct(v, tot)})" for l, v in top) + ".")
-            except Exception:
-                pass
 
     # — Répartitions —
     for col, d in (agg.get("distributions") or {}).items():
@@ -276,42 +258,6 @@ def _build_facts_digest(aggregated_data: dict, metadata: dict) -> str:
         except Exception:
             pass
 
-    # — Évolutions dans le temps —
-    for key, t in (agg.get("temporal") or {}).items():
-        try:
-            labels, vals = t.get("labels") or [], t.get("values") or []
-            n = len(vals)
-            ycol = t.get("y_col")
-            if n < 2 or len(labels) != n or _role(ycol) == "identifiant":
-                continue
-            used = t.get("aggregation_used", "mean")
-            if used == "sum" and _metric_for(ycol) == "mean":
-                # ex. prix unitaire additionné par période : valeur sans signification métier
-                lines.append(f"- Évolution {ycol} : NON EXPLOITABLE (la série additionne des valeurs de nature « moyenne » "
-                             f"— prix, taux ou notes) : ne pas l'utiliser pour un graphique ni pour une tendance.")
-                continue
-            first, last = vals[0], vals[-1]
-            pi, ti = max(range(n), key=lambda i: vals[i]), min(range(n), key=lambda i: vals[i])
-            chg = f"{(last - first) / abs(first) * 100:+.1f}".replace(".", ",") + " %" if first else "n/a"
-            what = "total par période" if used == "sum" else "MOYENNE par opération et par période (pas un total)"
-            txt = (f"- Évolution {ycol} ({what}, {t.get('granularity')}, {n} points, {labels[0]} → {labels[-1]}) : "
-                   f"{_fmt(first)} → {_fmt(last)} ({chg}) ; pic {labels[pi]} = {_fmt(vals[pi])} ; "
-                   f"creux {labels[ti]} = {_fmt(vals[ti])}")
-            if n < 4:
-                txt += " ; TROP PEU DE POINTS pour parler de tendance"
-            else:
-                s = _slope_rel(vals)
-                if abs(s) > 0.10 and (last - first) * s < 0:
-                    direction = "IRRÉGULIÈRE (pente et écart début/fin de sens contraire : pas de tendance nette)"
-                else:
-                    direction = "HAUSSE" if s > 0.10 else "BAISSE" if s < -0.10 else "STABLE"
-                txt += " ; tendance : " + direction
-                if vals[-2]:
-                    txt += f" ; dernier point vs précédent : {(vals[-1] - vals[-2]) / abs(vals[-2]) * 100:+.1f}".replace(".", ",") + " %"
-            lines.append(txt + ".")
-        except Exception:
-            pass
-
     # — Anomalies —
     for iid, d in (agg.get("insights_data") or {}).items():
         try:
@@ -333,20 +279,6 @@ def _even_sample(points: list, n: int) -> list:
         return points
     step = len(points) / n
     return [points[int(i * step)] for i in range(n)]
-
-
-def _trim_for_prompt(obj):
-    """Allège le JSON envoyé : nuage de points limité à 60, consignes génériques retirées (les faits les remplacent)."""
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if k == "instruction":
-                continue
-            out[k] = _even_sample(v, 60) if k == "scatter_points" and isinstance(v, list) else _trim_for_prompt(v)
-        return out
-    if isinstance(obj, list):
-        return [_trim_for_prompt(x) for x in obj]
-    return obj
 
 
 def _chat_json(client, system: str, user: str, temperature: float, max_tokens: int) -> dict:
@@ -384,7 +316,7 @@ Tu reçois la structure d'un fichier (colonnes, types, statistiques, 10 lignes).
 ÉTAPE 2 — Propose 4 à 6 insights. Chacun répond à UNE question de gestion concrète que le dirigeant se pose
 (ex. : « Quels produits portent mon chiffre d'affaires ? », « Quelle ville sous-performe ? », « Quelle filière décroche ? »),
 jamais à une description générique.
-- Varie les angles : classement/comparaison, total, concentration/répartition ; "trend" UNIQUEMENT s'il existe une colonne date ; "anomaly" UNIQUEMENT s'il existe une colonne numérique pertinente.
+- Varie les angles et les types : classement/comparaison (dimension + mesure), total, concentration/répartition, relation entre deux mesures numériques (type "comparison" avec 2 colonnes numériques), valeurs atypiques ; "trend" UNIQUEMENT s'il existe une colonne date ; "anomaly" UNIQUEMENT s'il existe une colonne numérique pertinente. Au moins 3 types différents quand les colonnes le permettent.
 - Utilise UNIQUEMENT des colonnes qui existent, avec leur nom EXACT. required_columns : 1 à 3 colonnes (une dimension + une mesure, ou une date + une mesure).
 - N'utilise JAMAIS un identifiant (id, référence, code, matricule) comme mesure.
 - Ne propose pas ce que les données ne permettent pas (marge sans coût, évolution sans date...).
@@ -505,236 +437,262 @@ Réponds UNIQUEMENT avec le JSON."""
 # ============================================================================
 # APPEL 2 — RAPPORT FINAL (après /confirm)
 #
-# Python a déjà calculé les agrégats ET les faits (parts, écarts, tendances,
-# fiabilité). L'IA interprète en langage métier et recommande des actions.
+# Les KPIs (valeurs) et les graphiques (types + données) sont décidés et calculés
+# par Python (chart_planner). L'IA n'écrit que les mots : libellés, lectures,
+# décisions, plan d'action. Elle ne peut donc ni changer un chiffre, ni choisir
+# un mauvais type de graphique.
 # ============================================================================
 
 FINAL_REPORT_SYSTEM_PROMPT = """Tu es un analyste BI senior qui travaille pour le dirigeant d'une PME. Il n'a pas de data analyst : ton rapport doit lui dire CE QUI SE PASSE dans son activité et CE QU'IL DOIT FAIRE, avec des chiffres.
-Tu reçois : (1) des FAITS calculés par Python (fiables : à citer tels quels), (2) les données agrégées détaillées (pour construire les graphiques), (3) les analyses choisies par l'utilisateur. Produis un rapport JSON pour un dashboard interactif Chart.js.
+
+Python a DÉJÀ calculé et figé : les KPIs (valeurs), les graphiques (type et données) et les FAITS. Tu ne modifies, ne recalcules et ne redonnes aucune valeur de KPI ni donnée de graphique. Ton travail : les MOTS — transformer ces faits en diagnostic métier et en décisions.
 
 ══════════ PRINCIPES ══════════
-1. Déduis d'abord le contexte métier des noms de colonnes (ventes, stock, RH, scolarité, finance...) et parle comme ce métier : « chiffre d'affaires », « clients », « références », « élèves »...
-2. Chaque phrase d'analyse contient un CHIFFRE tiré des faits (valeur, %, écart, rang) et NOMME l'entité concernée (le produit, la ville, la période). INTERDIT : les formulations génériques sans chiffre ni entité (« améliorer la qualité », « optimiser les ventes », « surveiller l'évolution », « mettre en place une stratégie », « il est important de », « il serait pertinent de »).
-3. Chaque recommandation = ACTION précise + ENTITÉ + CHIFFRE + pourquoi. Modèle : « Relancer en priorité [entité] : [chiffre] alors que [comparaison chiffrée] ; objectif : [cible mesurable]. »
-4. AUCUNE INVENTION. Seuls chiffres autorisés : ceux des faits/données, et des calculs simples dessus (somme, différence, ratio, part en %), arrondis. Une cause supposée s'écrit comme hypothèse : « Hypothèse à vérifier : ... ».
-5. Honnêteté statistique : si les faits signalent un petit échantillon, une corrélation peu fiable, une série trop courte ou une forte dispersion, dis-le en une phrase et ne tire pas de conclusion forte. Ne parle jamais de « tendance » pour une série de moins de 4 points. Une corrélation n'est pas une causalité.
-6. Si une information nécessaire manque dans le fichier, dis PRÉCISÉMENT quelle colonne ajouter (ex. : « ajoutez une colonne Coût pour calculer la marge ») au lieu de combler avec du général.
+1. Déduis le contexte métier des noms de colonnes (ventes, stock, RH, scolarité, finance, logistique, santé...) et parle comme ce métier (« chiffre d'affaires », « références », « élèves »...).
+2. Identifie le PROBLÈME que ce dirigeant doit résoudre avec ce fichier (ex. : « d'où vient mon chiffre d'affaires et où est-il fragile ? », « quelle filière décroche ? », « quels produits immobilisent mon stock ? ») et organise tout le rapport pour y répondre.
+3. Chaque phrase d'analyse contient un CHIFFRE tiré des faits et NOMME l'entité concernée (produit, ville, filière, période). INTERDIT : les formulations génériques (« améliorer la qualité », « optimiser les ventes », « surveiller l'évolution », « mettre en place une stratégie », « il est important de »).
+4. Chaque recommandation = ACTION précise + ENTITÉ + CHIFFRE + pourquoi + objectif mesurable. Modèle : « Relancer en priorité [entité] : [chiffre] contre [comparaison chiffrée] ; objectif : [cible]. »
+5. AUCUNE INVENTION. Seuls chiffres autorisés : ceux des faits et des calculs simples dessus (somme, différence, ratio, part en %), arrondis. Une cause supposée s'écrit « Hypothèse à vérifier : ... ».
+6. Honnêteté statistique : si les faits signalent un petit échantillon, une corrélation peu fiable, une période incomplète, une série courte ou une forte dispersion, dis-le en une phrase et ne tire pas de conclusion forte. Pas de « tendance » sans mention « tendance » dans les faits ; une corrélation n'est pas une causalité.
+7. Si une information nécessaire manque, dis PRÉCISÉMENT quelle colonne ajouter (ex. : « ajoutez une colonne Coût pour calculer la marge »).
+8. Une ligne « ESTIMATION » dans les faits : écris toujours « estimation » à côté du chiffre et recommande d'ajouter la colonne Montant/CA.
+9. Devise : les valeurs fournies contiennent déjà leur unité ; reprends-la telle quelle, jamais de devise sur des quantités, taux ou notes.
 
-══════════ AGRÉGATION ══════════
-- MOYENNE (mean_values) : prix unitaire, tarif, taux, %, note, score, âge, satisfaction, délai, durée.
-- SOMME (sum_values) : montant, chiffre d'affaires, ventes, coût, budget, salaire, quantité vendue, volume, stock.
-- NOMBRE (count_values) : nombre d'opérations / clients / élèves par catégorie.
-- Jamais d'addition de prix unitaires, taux ou notes.
-- Les champs « recommended_* » viennent des noms de colonnes et peuvent se tromper : en cas de désaccord avec la NATURE réelle de la colonne, la nature réelle prime (les deux valeurs sont fournies). Les FAITS indiquent l'agrégation retenue.
-- Une ligne « CA ESTIMÉ » des faits est une ESTIMATION : écris toujours « estimation » à côté du chiffre et recommande d'ajouter une colonne Montant/CA pour un résultat exact. Ne calcule pas d'autre CA toi-même.
+══════════ REPÈRES PAR MÉTIER (utilise celui qui correspond) ══════════
+- Ventes / commerce : concentration du CA (dépendance à un produit, client ou ville), produits ou zones qui sous-performent, saisonnalité et tendance, prix moyen par unité, relation prix/volume.
+- Stock / logistique : ruptures et surstocks, rotation, délais, références qui immobilisent le plus de valeur.
+- RH : masse salariale par service, écarts de rémunération, ancienneté, absences.
+- Scolarité / formation : filières ou classes en difficulté, écart entre meilleur et moins bon groupe, taux de réussite, absentéisme.
+- Finance / dépenses : postes qui pèsent le plus, dérives dans le temps, dépenses atypiques.
+- Santé / autre : répartition, écarts entre groupes, valeurs atypiques, évolutions.
 
-══════════ KPIs (3 à 5) ══════════
-- Ce qu'un dirigeant de ce métier suit réellement : totaux (CA, volumes), prix/taux/notes moyens, part du n°1 (concentration), écart entre meilleur et moins bon. Pas de KPI sur un identifiant, pas de « nombre de colonnes ».
-- value : chiffre formaté avec unité (espace pour les milliers, virgule décimale : « 1 350 000 FCFA », « 12,3 / 20 », « 73 % »). raw_value : nombre. unit : unité (vide si déjà dans value).
-- description (1-2 phrases) : ce que ça mesure ET comment le lire (comparer à la médiane, au maximum ou à la moyenne fournis).
-- trend / trend_value : UNIQUEMENT si un fait « Évolution » correspond à ce KPI (reprends son % et sa période) ; sinon null.
+══════════ KPIs ══════════
+Pour chaque KPI [kpi_x] fourni : 
+- label : nom métier court (5 mots max), sans la valeur (ex. : « Chiffre d'affaires estimé », « Part du premier produit »). Si les faits parlent d'estimation, le mot « estimation » figure dans le label.
+- description (1-2 phrases) : ce que ça mesure ET comment le lire, avec un repère chiffré tiré des faits (médiane, maximum, n°2, moyenne générale...) et ce qu'il faut en conclure pour la décision.
 
-══════════ GRAPHIQUES (2 à 4, jamais deux disant la même chose) ══════════
-- title = la CONCLUSION (ex. : « Les Ordinateurs font 96 % du chiffre d'affaires »), pas « Répartition par produit ».
-- description (2 phrases) : ce qu'il faut lire + l'écart chiffré. insight (1 phrase) : la DÉCISION qu'il éclaire.
-- bar : catégories triées de la plus grande à la plus petite, 10 maximum. line : seulement avec une série temporelle d'au moins 4 points. doughnut : 6 catégories maximum (regrouper le reste). pie : 5 maximum.
-- scatter : uniquement si |r| ≥ 0,4 sur au moins 10 points, 60 points maximum.
-- Les valeurs de data.datasets[].data sont EXACTEMENT celles des données (bon champ mean/sum/count) ; même longueur que labels. Préfère moins de graphiques à un graphique sans valeur.
-- bar/line : "label" du dataset = grandeur + unité (ex. « Total quantités »).
+══════════ GRAPHIQUES ══════════
+Pour chaque graphique [chart_x] fourni :
+- title : la CONCLUSION chiffrée (ex. : « Les Ordinateurs font 96 % du chiffre d'affaires »), pas « Répartition par produit ». 80 caractères max.
+- description (2 phrases) : ce qu'il faut lire + l'écart chiffré.
+- insight (1 phrase) : la DÉCISION qu'il éclaire, avec l'entité concernée.
 
 ══════════ INSIGHTS ══════════
-- Un insight par analyse sélectionnée par l'utilisateur, avec le même id et le même titre. Les analyses sont reprises dans « INSIGHTS SÉLECTIONNÉS » avec leurs colonnes.
-- description : le constat chiffré (2-3 phrases). value : le chiffre clé en une ligne (ex. : « 1 350 000 FCFA — 96 % du CA »).
-- interpretation : « Action : ... Pourquoi : ... À vérifier : ... » (action = quoi, sur quelle entité, avec quel objectif chiffré).
-- Si l'analyse ne peut pas être calculée avec les données reçues : value = « Données insuffisantes », description = ce qui manque exactement, interpretation = la colonne à ajouter dans le fichier.
-- data : toujours {}.
+Un insight par analyse sélectionnée, avec le même id :
+- title : reprends le titre fourni.
+- description : le constat chiffré (2-3 phrases) à partir des faits de CETTE analyse.
+- value : le chiffre clé en une ligne (ex. : « 1 350 000 FCFA — 96 % du CA »).
+- interpretation : « Action : ... Pourquoi : ... À vérifier : ... » (action = quoi, sur quelle entité, objectif chiffré).
+- Si les faits disent « Données insuffisantes » : value = « Données insuffisantes », description = ce qui manque exactement, interpretation = la colonne à ajouter.
+S'il n'y a aucune analyse sélectionnée, propose 3 insights utiles à partir des faits (id insight_1..3, type comparison|total|trend|anomaly|distribution).
 
 ══════════ RÉSUMÉ ══════════
 - title : le constat principal chiffré (12 mots max).
 - description (4-5 phrases) : 1) constat principal chiffré ; 2) second constat ou écart important ; 3) principal risque ou opportunité ; 4) la première action à lancer, avec entité et objectif ; 5) la limite des données si elle compte.
 - key_takeaways : exactement 3, au format « Constat chiffré → Action concrète ».
 
-══════════ DEVISE ══════════
-- Uniquement pour les colonnes monétaires (montant, prix, CA, coût, salaire, budget, frais) : devise détectée dans les données (€, $, £...), sinon FRANC CFA (FCFA). Jamais de devise sur des quantités, taux ou notes.
-
 ══════════ FORMAT ══════════
-- Réponds UNIQUEMENT avec un JSON valide — zéro texte, zéro markdown, zéro backtick.
-- Textes courts et denses : phrases directes, pas de phrases d'introduction.
+Réponds UNIQUEMENT avec un JSON valide — zéro texte autour, zéro markdown. Phrases courtes et denses, pas d'introduction.
 
-STRUCTURE OBLIGATOIRE :
 {
-  "summary": {
-    "title": "Constat principal chiffré",
-    "description": "4-5 phrases.",
-    "key_takeaways": [
-      "Constat chiffré → Action 1",
-      "Constat chiffré → Action 2",
-      "Constat chiffré → Action 3"
-    ]
-  },
-  "kpis": [
-    {
-      "id": "kpi_1",
-      "label": "Nom du KPI (vocabulaire métier)",
-      "value": "Valeur formatée avec unité",
-      "raw_value": 12.35,
-      "unit": "FCFA | % | unité | (vide si déjà dans value)",
-      "trend": "up|down|stable|null",
-      "trend_value": "ex: +28,6 % (2026-01-04 → 2026-03-01) ou null",
-      "description": "Ce que ça mesure + comment le lire",
-      "icon": "euro|percent|users|chart|trending-up|trending-down|target|clock|package|star"
-    }
-  ],
-  "charts": [
-    {
-      "id": "chart_1",
-      "type": "bar|line|pie|doughnut|scatter",
-      "title": "Conclusion du graphique",
-      "description": "2 phrases : lecture + écart chiffré.",
-      "insight": "La décision éclairée, en 1 phrase.",
-      "data": {
-        "labels": ["Label1", "Label2", "Label3"],
-        "datasets": [
-          {
-            "label": "Grandeur + unité",
-            "data": [12.5, 11.8, 13.1]
-          }
-        ]
-      },
-      "options": {
-        "x_label": "Axe X",
-        "y_label": "Axe Y",
-        "stacked": false,
-        "show_legend": true
-      }
-    }
-  ],
-  "insights": [
-    {
-      "id": "insight_1",
-      "title": "Titre de l'analyse sélectionnée",
-      "description": "Constat chiffré.",
-      "value": "Chiffre clé",
-      "type": "trend|comparison|total|anomaly|distribution",
-      "interpretation": "Action : ... Pourquoi : ... À vérifier : ...",
-      "data": {}
-    }
-  ]
-}
-
-TYPES DE GRAPHIQUES :
-- scatter : "data" ne contient PAS "labels". Contient uniquement : {"datasets": [{"label": "...", "data": [{"x": 1.2, "y": 3.4}, ...]}]}
-- pie/doughnut : "data" = {"labels": [...], "datasets": [{"data": [...nombres...]}]} — PAS de "label" dans le dataset"""
+  "summary": {"title": "...", "description": "...", "key_takeaways": ["... → ...", "... → ...", "... → ..."]},
+  "kpis": [{"id": "kpi_1", "label": "...", "description": "..."}],
+  "charts": [{"id": "chart_1", "title": "...", "description": "...", "insight": "..."}],
+  "insights": [{"id": "insight_1", "title": "...", "description": "...", "value": "...", "interpretation": "Action : ... Pourquoi : ... À vérifier : ..."}]
+}"""
 
 
-def _sanitize_report(result: dict) -> dict:
-    """Écarte ce qui casserait le dashboard : graphiques mal formés, KPIs sans valeur."""
-    ok_charts = []
-    for ch in result.get("charts", []):
-        if not isinstance(ch, dict):
-            continue
-        t = ch.get("type")
-        data = ch.get("data") or {}
-        ds = data.get("datasets")
-        if t not in {"bar", "line", "pie", "doughnut", "scatter"} or not isinstance(ds, list) or not ds:
-            print(f"⚠️ Graphique écarté (type/datasets invalides) : {ch.get('title')!r}")
-            continue
-        try:
-            if t == "scatter":
-                pts = ds[0].get("data") if isinstance(ds[0], dict) else None
-                if not pts or not all(isinstance(p, dict) and "x" in p and "y" in p for p in pts):
-                    raise ValueError("points scatter invalides")
-            else:
-                labels = data.get("labels")
-                if not isinstance(labels, list) or not labels:
-                    raise ValueError("labels manquants")
-                for d in ds:
-                    vals = d.get("data") if isinstance(d, dict) else None
-                    if not isinstance(vals, list) or len(vals) != len(labels):
-                        raise ValueError("longueur data ≠ labels")
-                    coerced = []
-                    for v in vals:
-                        if isinstance(v, str):
-                            v = float(v.replace(" ", "").replace(",", "."))
-                        if isinstance(v, bool) or not isinstance(v, (int, float)):
-                            raise ValueError("valeur non numérique")
-                        coerced.append(v)
-                    d["data"] = coerced
-        except (ValueError, TypeError) as e:
-            print(f"⚠️ Graphique écarté ({e}) : {ch.get('title')!r}")
-            continue
-        ok_charts.append(ch)
-    result["charts"] = ok_charts[:4]
-
-    result["kpis"] = [k for k in result.get("kpis", [])
-                      if isinstance(k, dict) and k.get("value") not in (None, "")][:5]
-    result["insights"] = [i for i in result.get("insights", []) if isinstance(i, dict)]
-    return result
+_NUM_RE = re.compile(r"\d+(?:[   ]\d{3})*(?:[.,]\d+)?")
 
 
-def _collect_numbers(obj, acc: list):
-    if isinstance(obj, dict):
-        for v in obj.values():
-            _collect_numbers(v, acc)
-    elif isinstance(obj, list):
-        for v in obj:
-            _collect_numbers(v, acc)
-    elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
-        acc.append(float(obj))
-
-
-def _audit_chart_numbers(result: dict, aggregated_data: dict):
-    """Journalise les valeurs de graphiques absentes des agrégats Python (aide au diagnostic)."""
+def _to_float(raw: str):
     try:
-        known = []
-        _collect_numbers(aggregated_data, known)
-        for ch in result.get("charts", []):
-            if ch.get("type") == "scatter":
+        return float(re.sub(r"[   ]", "", raw).replace(",", "."))
+    except ValueError:
+        return None
+
+
+def _allowed_numbers(texts: list) -> dict:
+    """
+    Référence de l'audit : chiffres des faits + calculs simples dessus.
+    - petits nombres (< 1000) : valeurs des faits, ratios, %, différences, sommes ;
+    - grands nombres (≥ 1000) : valeurs des faits, sommes et différences entre grands nombres uniquement
+      (sinon les combinaisons couvriraient presque tout et l'audit ne détecterait rien).
+    """
+    base = set()
+    for t in texts:
+        for m in _NUM_RE.finditer(str(t)):
+            x = _to_float(m.group())
+            if x is not None:
+                base.add(round(x, 4))
+    base = sorted(base)
+    small = [x for x in base if x < 1000][:180]
+    large = [x for x in base if x >= 1000][:80]
+
+    lo = set(small)
+    for a in small:
+        for b in small:
+            if b:
+                lo.add(a / b)
+                lo.add(a / b * 100)
+            lo.add(abs(a - b))
+            lo.add(a + b)
+    hi = set(large)
+    for a in large:
+        for b in large:
+            hi.add(abs(a - b))
+            hi.add(a + b)
+    return {"lo": np.array(sorted(lo) or [0.0]), "hi": np.array(sorted(hi) or [0.0])}
+
+
+def _unknown_numbers(texts: list, allowed: dict) -> list:
+    """Chiffres écrits par l'IA qui n'existent ni dans les faits ni comme calcul simple dessus."""
+    bad = []
+    for t in texts:
+        for m in _NUM_RE.finditer(str(t)):
+            x = _to_float(m.group())
+            if x is None:
                 continue
-            for d in (ch.get("data") or {}).get("datasets", []):
-                bad = [v for v in d.get("data", [])
-                       if not any(abs(v - k) <= max(0.011, 0.005 * abs(k)) for k in known)]
-                if bad:
-                    print(f"⚠️ Graphique {ch.get('id')!r} : {len(bad)} valeur(s) absente(s) des agrégats "
-                          f"(ex. {bad[:3]}) — à vérifier")
-    except Exception:
-        pass
+            is_int = x == int(x)
+            if is_int and (x <= 12 or 1900 <= x <= 2100):   # rangs, mois, petits comptes, années
+                continue
+            if x >= 1000:
+                arr, tol = allowed["hi"], max(1.0, 0.01 * x)
+            else:
+                arr, tol = allowed["lo"], max(0.06, 0.02 * abs(x), 0.5 if is_int else 0.0)
+            if not np.any(np.abs(arr - x) <= tol):
+                bad.append(m.group().strip())
+    return list(dict.fromkeys(bad))[:10]
+
+
+def _narrative_texts(nar: dict) -> list:
+    out = []
+    s = nar.get("summary") or {}
+    if isinstance(s, dict):
+        out += [s.get("title", ""), s.get("description", "")] + list(s.get("key_takeaways") or [])
+    for k in nar.get("kpis") or []:
+        if isinstance(k, dict):
+            out += [k.get("label", ""), k.get("description", "")]
+    for c in nar.get("charts") or []:
+        if isinstance(c, dict):
+            out += [c.get("title", ""), c.get("description", ""), c.get("insight", "")]
+    for i in nar.get("insights") or []:
+        if isinstance(i, dict):
+            out += [i.get("description", ""), i.get("value", ""), i.get("interpretation", "")]
+    return [str(x) for x in out if x]
+
+
+def _clip(text, n: int) -> str:
+    text = str(text or "").strip()
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
+
+
+def _plan_blocks(plan: dict, selected_insights: list):
+    kp = []
+    for k in plan.get("kpis", []):
+        trend = f" | évolution : {k['trend_value']}" if k.get("trend_value") else ""
+        kp.append(f"  [{k['id']}] VALEUR FIGÉE : {k['value']}{trend} | libellé provisoire : {k['label']}\n"
+                  f"      faits : {k.get('_facts', '')}")
+    ch = []
+    for c in plan.get("charts", []):
+        bound = f" | répond à l'analyse [{c['insight_id']}]" if c.get("insight_id") else ""
+        ch.append(f"  [{c['id']}] type {c['type']} (figé){bound} | titre provisoire : {c['default_title']}\n"
+                  f"      faits : {' '.join(c.get('facts', []))}")
+    ins = []
+    for i in selected_insights:
+        facts = " ".join((plan.get("insight_facts") or {}).get(i.get("id"), []))
+        ins.append(f"  [{i.get('id', '?')}] [{i.get('type', '?')}] {i.get('title', '')} "
+                   f"(colonnes : {', '.join(i.get('required_columns', []) or [])})\n"
+                   f"      faits : {facts or 'Données insuffisantes : aucun fait calculable pour cette analyse.'}")
+    return "\n".join(kp), "\n".join(ch), "\n".join(ins)
+
+
+def _merge_report(plan: dict, nar: dict, selected_insights: list, facts: str) -> dict:
+    """Assemble : chiffres et graphiques de Python + textes de l'IA (avec repli sur des textes factuels)."""
+    nar = nar if isinstance(nar, dict) else {}
+    ai_ok = bool(nar)
+
+    kmap = {k.get("id"): k for k in (nar.get("kpis") or []) if isinstance(k, dict)}
+    kpis = []
+    for k in plan.get("kpis", []):
+        t = kmap.get(k["id"], {})
+        label = _clip(t.get("label") or k["label"], 60)
+        if "estimation" in k["label"].lower() and "estim" not in label.lower():
+            label = _clip(label, 48) + " (estimation)"
+        kpis.append({
+            "id": k["id"], "label": label,
+            "value": k["value"], "raw_value": k["raw_value"], "unit": k.get("unit", ""),
+            "trend": k.get("trend"), "trend_value": k.get("trend_value"),
+            "description": _clip(t.get("description") or k.get("_facts", ""), 400),
+            "icon": k.get("icon", "chart"),
+        })
+
+    cmap = {c.get("id"): c for c in (nar.get("charts") or []) if isinstance(c, dict)}
+    charts = []
+    for c in plan.get("charts", []):
+        t = cmap.get(c["id"], {})
+        title = _clip(t.get("title") or c["default_title"], 110)
+        if "estimation" in c["default_title"].lower() and "estim" not in title.lower():
+            title = _clip(title, 96) + " (estimation)"
+        charts.append({
+            "id": c["id"], "type": c["type"],
+            "title": title,
+            "description": _clip(t.get("description") or c["default_description"], 400),
+            "insight": _clip(t.get("insight") or "", 300),
+            "data": c["data"], "options": c["options"],
+        })
+
+    imap = {i.get("id"): i for i in (nar.get("insights") or []) if isinstance(i, dict)}
+    insights = []
+    if selected_insights:
+        for ins in selected_insights:
+            iid = ins.get("id")
+            t = imap.get(iid, {})
+            f = " ".join((plan.get("insight_facts") or {}).get(iid, []))
+            insights.append({
+                "id": iid, "title": ins.get("title") or t.get("title") or "Analyse",
+                "description": t.get("description") or _clip(f, 400),
+                "value": t.get("value") or ("Données insuffisantes" if f.startswith("Données insuffisantes") else ""),
+                "type": ins.get("type", "comparison"),
+                "interpretation": t.get("interpretation") or "", "data": {},
+            })
+    else:
+        for n, t in enumerate((nar.get("insights") or [])[:3]):
+            if isinstance(t, dict):
+                insights.append({
+                    "id": t.get("id") or f"insight_{n + 1}", "title": t.get("title") or f"Insight {n + 1}",
+                    "description": t.get("description", ""), "value": t.get("value", ""),
+                    "type": t.get("type") if t.get("type") in ("trend", "comparison", "total", "anomaly", "distribution") else "comparison",
+                    "interpretation": t.get("interpretation", ""), "data": {},
+                })
+
+    s = nar.get("summary") if isinstance(nar.get("summary"), dict) else {}
+    if not ai_ok:
+        lines = [ln.lstrip("- ").strip() for ln in facts.splitlines() if ln.strip()][:4]
+        s = {"title": "Rapport d'analyse",
+             "description": "Les commentaires de l'IA sont momentanément indisponibles : voici les chiffres calculés. "
+                            + " ".join(lines),
+             "key_takeaways": []}
+    takeaways = [str(x) for x in (s.get("key_takeaways") or []) if x][:3]
+    return {
+        "summary": {"title": s.get("title") or "Rapport d'analyse", "description": s.get("description") or "",
+                    "key_takeaways": takeaways},
+        "kpis": kpis, "charts": charts, "insights": insights,
+    }
 
 
 def generate_final_report(aggregated_data: dict, selected_insights: list, metadata: dict) -> dict:
     client = get_openai_client()
 
-    numeric_cols    = metadata.get("numeric_columns", [])
+    numeric_cols = metadata.get("numeric_columns", [])
     categorical_cols = metadata.get("categorical_columns", [])
-    text_cols       = metadata.get("text_columns", [])
-    date_cols       = metadata.get("date_columns", [])
-    statistics      = metadata.get("statistics", {})
-
-    # Résumé stats global pour contexte
-    stats_lines = []
-    all_cols = numeric_cols + [c for c in (categorical_cols + text_cols)
-                               if statistics.get(c, {}).get("type") in ["text", "categorical"]]
-    for col in all_cols[:12]:
-        stat = statistics.get(col, {})
-        if stat.get("type") in ["integer", "float"]:
-            agg = _best_aggregation_label(col)
-            stats_lines.append(
-                f"  {col} [{agg}]: moyenne={stat.get('mean')}, médiane={stat.get('median')}, min={stat.get('min')}, "
-                f"max={stat.get('max')}, total={stat.get('sum')}"
-            )
-        elif stat.get("type") in ["text", "categorical"]:
-            top = stat.get("top_values", [])[:3]
-            top_str = ", ".join(f"{v['value']}={v['pct']}%" for v in top)
-            stats_lines.append(f"  {col}: {stat.get('unique_count')} valeurs → {top_str}")
-
-    insights_str = "\n".join([
-        f"  [{ins.get('id','?')}] [{ins.get('type','?')}] {ins.get('title','')}: {ins.get('description','')} "
-        f"(colonnes : {', '.join(ins.get('required_columns', []) or [])})"
-        for ins in selected_insights
-    ])
+    text_cols = metadata.get("text_columns", [])
+    date_cols = metadata.get("date_columns", [])
+    plan = (aggregated_data or {}).get("plan") or {"charts": [], "kpis": [], "insight_facts": {}, "notes": []}
 
     facts = _build_facts_digest(aggregated_data, metadata)
-    payload = json.dumps(_trim_for_prompt(aggregated_data), ensure_ascii=False, separators=(",", ":"), default=str)
+    kpi_block, chart_block, insight_block = _plan_blocks(plan, selected_insights)
+    notes = "\n".join(f"- {n}" for n in plan.get("notes", []))
 
     user_msg = f"""DATASET :
 - {metadata.get('row_count', 0):,} lignes | {metadata.get('column_count', 0)} colonnes
@@ -742,55 +700,49 @@ def generate_final_report(aggregated_data: dict, selected_insights: list, metada
 - Colonnes catégorielles / texte : {categorical_cols + text_cols}
 - Colonnes dates : {date_cols}
 
-FAITS CALCULÉS PAR PYTHON (fiables — cite-les, ne les recalcule pas) :
+NOTES DE CALCUL :
+{notes or '- (aucune)'}
+
+FAITS GLOBAUX CALCULÉS PAR PYTHON (fiables — cite-les, ne les recalcule pas) :
 {facts}
 
-STATISTIQUES GLOBALES :
-{chr(10).join(stats_lines) or '  (non disponibles)'}
+KPIs PRÉPARÉS (valeurs figées — écris seulement label et description) :
+{kpi_block or '  (aucun)'}
 
-INSIGHTS SÉLECTIONNÉS PAR L'UTILISATEUR (un insight de sortie par ligne, même id) :
-{insights_str or '  (aucun — propose 3 insights utiles à partir des faits)'}
+GRAPHIQUES PRÉPARÉS (type et données figés — écris title, description, insight) :
+{chart_block or '  (aucun)'}
 
-══════════════════════════════════════════════════════
-DONNÉES AGRÉGÉES DÉTAILLÉES (valeurs EXACTES à utiliser pour les graphiques)
-Les « recommended_* » sont des suggestions : la nature réelle de la colonne prime (voir faits).
-══════════════════════════════════════════════════════
-{payload}
+ANALYSES SÉLECTIONNÉES PAR L'UTILISATEUR (un insight de sortie par ligne, même id) :
+{insight_block or '  (aucune — propose 3 insights utiles à partir des faits)'}
 
-Génère le rapport JSON complet. Réponds UNIQUEMENT avec le JSON."""
+Génère le JSON. Réponds UNIQUEMENT avec le JSON."""
 
-    result = _chat_json(client, FINAL_REPORT_SYSTEM_PROMPT, user_msg, temperature=0.15, max_tokens=5000)
-    result.setdefault("summary", {"title": "Rapport d'analyse", "description": "", "key_takeaways": []})
-    result.setdefault("kpis", [])
-    result.setdefault("charts", [])
-    result.setdefault("insights", [])
-    if not isinstance(result["summary"], dict):
-        result["summary"] = {"title": "Rapport d'analyse", "description": str(result["summary"]), "key_takeaways": []}
-    result["summary"].setdefault("title", "Rapport d'analyse")
-    result["summary"].setdefault("description", "")
-    result["summary"].setdefault("key_takeaways", [])
+    allowed = _allowed_numbers([facts, notes, kpi_block, chart_block, insight_block])
 
-    result = _sanitize_report(result)
-    _audit_chart_numbers(result, aggregated_data)
+    try:
+        nar = _chat_json(client, FINAL_REPORT_SYSTEM_PROMPT, user_msg, temperature=0.15, max_tokens=5000)
+    except Exception as e:
+        print(f"⚠️ Rédaction IA indisponible, rapport chiffré sans commentaires : {e}")
+        return _merge_report(plan, {}, selected_insights, facts)
 
-    for i, chart in enumerate(result["charts"]):
-        chart.setdefault("id", f"chart_{i+1}")
-        chart.setdefault("options", {})
-        chart["options"].setdefault("show_legend", True)
-        chart["options"].setdefault("stacked", False)
+    # Audit : un chiffre écrit par l'IA doit exister dans les faits (ou en dériver simplement)
+    bad = _unknown_numbers(_narrative_texts(nar), allowed)
+    if len(bad) >= 2:
+        print(f"⚠️ {len(bad)} chiffre(s) absents des faits : {bad} — correction demandée")
+        try:
+            retry_msg = (user_msg + "\n\nTON JSON PRÉCÉDENT :\n" + json.dumps(nar, ensure_ascii=False)[:9000] +
+                         f"\n\nCORRECTION : ces chiffres n'existent pas dans les FAITS : {bad}. Réécris le JSON complet "
+                         "sans eux : n'utilise que des chiffres présents dans les faits ou des calculs simples dessus.")
+            nar2 = _chat_json(client, FINAL_REPORT_SYSTEM_PROMPT, retry_msg, temperature=0.1, max_tokens=5000)
+            bad2 = _unknown_numbers(_narrative_texts(nar2), allowed)
+            if len(bad2) < len(bad):
+                nar, bad = nar2, bad2
+        except Exception as e:
+            print(f"⚠️ Correction impossible, version initiale conservée : {e}")
+    if bad:
+        print(f"⚠️ Chiffres non vérifiés conservés : {bad}")
 
-    for i, kpi in enumerate(result["kpis"]):
-        kpi.setdefault("id", f"kpi_{i+1}")
-        kpi.setdefault("trend", None)
-        kpi.setdefault("trend_value", None)
-        kpi.setdefault("icon", "chart")
-
-    for i, ins in enumerate(result["insights"]):
-        ins.setdefault("id", f"insight_{i+1}")
-        ins.setdefault("interpretation", "")
-        ins.setdefault("data", {})
-
-    return result
+    return _merge_report(plan, nar, selected_insights, facts)
 
 
 # ============================================================================

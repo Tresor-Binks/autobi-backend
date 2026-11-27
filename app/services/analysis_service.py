@@ -40,6 +40,20 @@ def run_analysis_pipeline(
     print(f"✅ Dataset chargé: {len(df)} lignes")
 
     aggregated_data = compute_aggregations(df, metadata, selected_insights)
+
+    # Choix des graphiques et calcul des KPIs par règles (types variés, chiffres exacts) ;
+    # l'IA n'écrit ensuite que les textes. Si le planificateur échoue, le rapport reste possible (sans graphiques).
+    try:
+        from app.services.chart_planner import build_plan
+        aggregated_data["plan"] = build_plan(df, metadata, selected_insights)
+        plan = aggregated_data["plan"]
+        print(f"🧭 Plan : {len(plan['charts'])} graphique(s) "
+              f"{[c['type'] for c in plan['charts']]}, {len(plan['kpis'])} KPI(s)")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"⚠️ Planificateur de graphiques en échec : {e}")
+
     report = generate_final_report(aggregated_data, selected_insights, metadata)
 
     return {
